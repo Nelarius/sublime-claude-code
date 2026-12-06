@@ -1,7 +1,7 @@
 # Claude Code for Sublime Text
 
 A minimal [Claude Code](https://claude.com/product/claude-code) IDE integration for
-Sublime Text 4. It adds no panels, layouts, tab colors or diff views.
+Sublime Text 4.
 
 - **Selection streaming:** Claude Code sees which file you're in and what you have selected.
 - **@-mention:** add the selected lines (or the whole file) to Claude Code's prompt.
