@@ -1,7 +1,11 @@
 """Connects Sublime Text to Claude Code without changing how the editor behaves.
 
-Apart from the commands at the bottom, everything that talks to a client runs on
-Sublime's async thread.
+Every window that has folders open gets its own server and lock file, listing
+only that window's folders. Claude Code matches a session to the lock file whose
+folders contain its working directory, so a session sees only its own window.
+
+Apart from the commands and the window-closing hook at the bottom, everything
+that talks to a client or touches ``_bridges`` runs on Sublime's async thread.
 """
 
 import json
@@ -18,14 +22,19 @@ STATUS_KEY = "claude_code"
 SELECTION_DEBOUNCE_MS = 100
 # Claude Code starts listening for selections shortly after it says it connected.
 GREETING_DELAY_MS = 500
-LOCK_REFRESH_MS = 2000
+# Folders can be added and removed without any event, so check them this often.
+WINDOW_SYNC_MS = 2000
 DIFF_HINT = 'To see diffs in Claude Code, set "Diff tool" to "terminal" in /config'
 
-_bridge = None
+_bridges = {}  # window id -> Bridge
+_running = False
 
 
 class Bridge:
-    def __init__(self):
+    """The server, lock file and selection state of one window."""
+
+    def __init__(self, window):
+        self._window = window
         self._token = secrets.token_hex(16)
         self._server = websocket.Server(
             self._token,
@@ -40,14 +49,15 @@ class Bridge:
         self._latest_selection = None
         self._selection_generation = 0
         self._running = False
-        self._tools = _context_tools(lambda: self._latest_selection)
+        self._tools = _context_tools(window, lambda: self._latest_selection)
 
-    def start(self):
+    def start(self, folders):
         self._port = self._server.start()
         self._running = True
-        self._refresh_lock()
+        self.refresh_lock(folders)
         self.schedule_selection()
-        print("[Claude Code] listening on port {}".format(self._port))
+        print("[Claude Code] listening on port {} for {}".format(
+            self._port, ", ".join(folders)))
 
     def stop(self):
         if not self._running:
@@ -55,9 +65,8 @@ class Bridge:
         self._running = False
         self._server.stop()
         lockfile.remove(self._port)
-        for window in sublime.windows():
-            for view in window.views():
-                view.erase_status(STATUS_KEY)
+        for view in self._window.views():
+            view.erase_status(STATUS_KEY)
 
     @property
     def connected(self):
@@ -72,6 +81,12 @@ class Bridge:
         else:
             view.erase_status(STATUS_KEY)
 
+    def refresh_lock(self, folders):
+        """Rewrite the lock file if the folders changed or it went missing."""
+        if folders != self._folders or not os.path.exists(lockfile.path(self._port)):
+            lockfile.write(self._port, self._token, folders)
+            self._folders = folders
+
     def schedule_selection(self):
         """Publish the selection once it has stopped changing."""
         self._selection_generation += 1
@@ -84,12 +99,12 @@ class Bridge:
         sublime.set_timeout_async(publish, SELECTION_DEBOUNCE_MS)
 
     def _publish_selection(self):
-        selection = _active_selection()
+        selection = _selection(self._window.active_view())
         if selection is None:
             # Focus is on something that is not a file, such as a terminal tab.
             # Keep sharing the last file unless it has since been closed.
             latest = self._latest_selection
-            if latest is None or _is_open(latest["filePath"]):
+            if latest is None or self._window.find_open_file(latest["filePath"]):
                 return
             self._latest_selection = None
             self.notify("selection_changed", _no_selection())
@@ -118,24 +133,54 @@ class Bridge:
 
     def _greet(self, connection):
         """Tell a new session what is selected without waiting for a change."""
-        selection = _active_selection() or self._latest_selection
+        selection = _selection(self._window.active_view()) or self._latest_selection
         if self._running and selection is not None:
             connection.send_text(mcp.notification("selection_changed", selection))
 
     def _refresh_status(self):
-        for window in sublime.windows():
-            for view in window.views():
-                self.show_status(view)
+        for view in self._window.views():
+            self.show_status(view)
 
-    def _refresh_lock(self):
-        """Keep the lock file current; folders can change without any event."""
-        if not self._running:
-            return
-        folders = _workspace_folders()
-        if folders != self._folders or not os.path.exists(lockfile.path(self._port)):
-            lockfile.write(self._port, self._token, folders)
-            self._folders = folders
-        sublime.set_timeout_async(self._refresh_lock, LOCK_REFRESH_MS)
+
+# ---------- one bridge per window ----------
+
+
+def _sync_windows():
+    """Give each window with folders a bridge, and keep its lock file current."""
+    windows = {window.id(): window for window in sublime.windows()}
+    for window_id in list(_bridges):
+        if window_id not in windows:
+            _forget(window_id)
+    for window_id, window in windows.items():
+        folders = _workspace_folders(window)
+        bridge = _bridges.get(window_id)
+        if bridge is None:
+            if folders:
+                bridge = Bridge(window)
+                bridge.start(folders)
+                _bridges[window_id] = bridge
+        elif folders:
+            bridge.refresh_lock(folders)
+        else:
+            # A lock file without folders matches no session; drop it.
+            _forget(window_id)
+
+
+def _sync_loop():
+    if _running:
+        _sync_windows()
+        sublime.set_timeout_async(_sync_loop, WINDOW_SYNC_MS)
+
+
+def _forget(window_id):
+    bridge = _bridges.pop(window_id, None)
+    if bridge is not None:
+        bridge.stop()
+
+
+def _bridge_for(view):
+    window = view.window() if view else None
+    return _bridges.get(window.id()) if window else None
 
 
 def _is_diff_request(message):
@@ -147,24 +192,16 @@ def _is_diff_request(message):
     )
 
 
-def _workspace_folders():
+def _workspace_folders(window):
     folders = []
-    for window in sublime.windows():
-        folders.extend(f for f in window.folders() if f not in folders)
+    for folder in window.folders():
+        if folder not in folders:
+            folders.append(folder)
     return folders
 
 
 def _file_uri(path):
     return pathlib.Path(path).as_uri()
-
-
-def _is_open(path):
-    return any(window.find_open_file(path) for window in sublime.windows())
-
-
-def _active_view():
-    window = sublime.active_window()
-    return window.active_view() if window else None
 
 
 def _selection(view):
@@ -187,10 +224,6 @@ def _selection(view):
     }
 
 
-def _active_selection():
-    return _selection(_active_view())
-
-
 def _no_selection():
     origin = {"line": 0, "character": 0}
     return {"text": "", "selection": {"start": origin, "end": origin, "isEmpty": True}}
@@ -204,10 +237,10 @@ def _mention(view, region):
     return {"filePath": view.file_name(), "lineStart": first_row, "lineEnd": last_row}
 
 
-# ---------- tools Claude Code can call to ask about the editor ----------
+# ---------- tools Claude Code can call to ask about its window ----------
 
 
-def _context_tools(latest_selection):
+def _context_tools(window, latest_selection):
     nothing = {"type": "object", "properties": {}}
     a_file = {
         "type": "object",
@@ -216,7 +249,7 @@ def _context_tools(latest_selection):
     }
 
     def current_selection(arguments):
-        selection = _active_selection()
+        selection = _selection(window.active_view())
         if selection is None:
             return {"success": False, "message": "No active editor found"}
         return dict(selection, success=True)
@@ -227,23 +260,9 @@ def _context_tools(latest_selection):
             return {"success": False, "message": "No selection available"}
         return dict(selection, success=True)
 
-    return {
-        "getCurrentSelection": (
-            "Get the selection in the active editor", nothing, current_selection),
-        "getLatestSelection": (
-            "Get the most recent selection in any file", nothing, last_selection),
-        "getOpenEditors": ("List the open files", nothing, _open_editors),
-        "getWorkspaceFolders": (
-            "List the folders open in the editor", nothing, _folder_listing),
-        "checkDocumentDirty": (
-            "Check whether an open file has unsaved changes", a_file, _document_dirty),
-    }
-
-
-def _open_editors(arguments):
-    tabs = []
-    for window in sublime.windows():
+    def open_editors(arguments):
         active = window.active_view()
+        tabs = []
         for view in window.views():
             path = view.file_name()
             if path is None:
@@ -256,70 +275,96 @@ def _open_editors(arguments):
                 "languageId": syntax.scope.split(".")[-1] if syntax else "plaintext",
                 "isDirty": view.is_dirty(),
             })
-    return {"tabs": tabs}
+        return {"tabs": tabs}
 
+    def folder_listing(arguments):
+        folders = _workspace_folders(window)
+        return {
+            "success": True,
+            "folders": [
+                {"name": os.path.basename(f), "uri": _file_uri(f), "path": f}
+                for f in folders
+            ],
+            "rootPath": folders[0] if folders else "",
+        }
 
-def _folder_listing(arguments):
-    folders = _workspace_folders()
-    return {
-        "success": True,
-        "folders": [
-            {"name": os.path.basename(f), "uri": _file_uri(f), "path": f} for f in folders
-        ],
-        "rootPath": folders[0] if folders else "",
-    }
-
-
-def _document_dirty(arguments):
-    path = arguments.get("filePath", "")
-    for window in sublime.windows():
+    def document_dirty(arguments):
+        path = arguments.get("filePath", "")
         view = window.find_open_file(path)
-        if view is not None:
-            return {
-                "success": True,
-                "filePath": path,
-                "isDirty": view.is_dirty(),
-                "isUntitled": False,
-            }
-    return {"success": False, "message": "Document not open: {}".format(path)}
+        if view is None:
+            return {"success": False, "message": "Document not open: {}".format(path)}
+        return {
+            "success": True,
+            "filePath": path,
+            "isDirty": view.is_dirty(),
+            "isUntitled": False,
+        }
+
+    return {
+        "getCurrentSelection": (
+            "Get the selection in the active editor", nothing, current_selection),
+        "getLatestSelection": (
+            "Get the most recent selection in any file", nothing, last_selection),
+        "getOpenEditors": ("List the open files", nothing, open_editors),
+        "getWorkspaceFolders": (
+            "List the folders open in the editor", nothing, folder_listing),
+        "checkDocumentDirty": (
+            "Check whether an open file has unsaved changes", a_file, document_dirty),
+    }
 
 
 # ---------- Sublime Text entry points ----------
 
 
 def plugin_loaded():
-    global _bridge
-    bridge = Bridge()
-    bridge.start()
-    _bridge = bridge
+    global _running
+    _running = True
+    sublime.set_timeout_async(_sync_loop)
 
 
 def plugin_unloaded():
-    global _bridge
-    if _bridge is not None:
-        _bridge.stop()
-        _bridge = None
+    global _running
+    _running = False
+    for window_id in list(_bridges):
+        _forget(window_id)
 
 
 class ClaudeCodeListener(sublime_plugin.EventListener):
     def on_selection_modified_async(self, view):
         # Views without a file include terminals, which "select" constantly.
-        if _bridge and view.file_name():
-            _bridge.schedule_selection()
+        bridge = _bridge_for(view)
+        if bridge and view.file_name():
+            bridge.schedule_selection()
 
     def on_activated_async(self, view):
-        if _bridge:
-            _bridge.show_status(view)
+        bridge = _bridge_for(view)
+        if bridge:
+            bridge.show_status(view)
             if view.file_name():
-                _bridge.schedule_selection()
+                bridge.schedule_selection()
 
     def on_post_save_async(self, view):
-        if _bridge:
-            _bridge.schedule_selection()  # an untitled buffer may now be a file
+        bridge = _bridge_for(view)
+        if bridge:
+            bridge.schedule_selection()  # an untitled buffer may now be a file
 
     def on_close(self, view):
-        if _bridge and view.file_name():
-            _bridge.schedule_selection()
+        if view.file_name():
+            # The closed view may no longer know its window.
+            for bridge in list(_bridges.values()):
+                bridge.schedule_selection()
+
+    def on_new_window_async(self, window):
+        if _running:
+            _sync_windows()
+
+    def on_load_project_async(self, window):
+        if _running:
+            _sync_windows()
+
+    def on_pre_close_window(self, window):
+        window_id = window.id()
+        sublime.set_timeout_async(lambda: _forget(window_id))
 
     def on_exit(self):
         plugin_unloaded()
@@ -329,9 +374,10 @@ class ClaudeCodeMentionCommand(sublime_plugin.TextCommand):
     """Add an @-mention of the selected lines, or of the file, to Claude's prompt."""
 
     def run(self, edit):
-        bridge = _bridge
+        bridge = _bridge_for(self.view)
         if bridge is None or not bridge.connected:
-            sublime.status_message("Claude Code is not connected (run /ide in Claude Code)")
+            sublime.status_message(
+                "Claude Code is not connected to this window (run /ide in Claude Code)")
             return
         mentions = [_mention(self.view, r) for r in self.view.sel() if not r.empty()]
         if not mentions:

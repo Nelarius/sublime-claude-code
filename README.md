@@ -51,16 +51,19 @@ No key is bound by default. To add one, put this in
 
 ## Good to know
 
-- The current selection is shared automatically with every connected session and is
-  included with your next prompt. An @-mention also goes to every connected session.
+- Each Sublime window with folders open is a separate IDE to Claude Code, and a
+  session connects to the window whose folders contain its working directory. That
+  window's selection is shared automatically with the session and is included with
+  your next prompt. A session sees nothing from other windows.
+- An @-mention goes to every session connected to the window it was made in.
 - Claude Code reads mentioned files from disk, so save before mentioning.
 - Switching to a tab that isn't a file (a terminal, an untitled buffer) keeps the
   last file's selection shared.
 - If `/ide` doesn't list Sublime Text, check that `claude` is running inside a folder
-  that is open in Sublime, and look for `[Claude Code] listening on port …` in the
-  console (**View › Show Console**).
+  that is open in Sublime, and look for `[Claude Code] listening on port … for <folder>`
+  in the console (**View › Show Console**).
 - After Sublime or the plugin restarts, run `/ide` again in sessions that were
   already open.
 
-The server listens only on `127.0.0.1` and requires the random token stored in
-`~/.claude/ide/<port>.lock`.
+Each window's server listens only on `127.0.0.1` and requires the random token stored
+in its `~/.claude/ide/<port>.lock`.
